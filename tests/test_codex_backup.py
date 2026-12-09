@@ -3,9 +3,10 @@ import sqlite3
 import tempfile
 import unittest
 import zipfile
+from contextlib import closing
 from pathlib import Path
 
-from codex_backup import backup, inspect, restore
+from codex_backup import backup, inspect, restore, remap_rollout_paths
 
 
 class BackupTests(unittest.TestCase):
@@ -33,8 +34,35 @@ class BackupTests(unittest.TestCase):
         target = self.base / "target"
         restore(self.archive, target, False, False)
         self.assertEqual((target / "sessions/2026/12/09/rollout-test.jsonl").read_text(), '{"test":true}\n')
-        self.assertEqual(sqlite3.connect(target / "state_5.sqlite").execute("select id from threads").fetchone()[0], "test")
-        self.assertEqual(sqlite3.connect(target / "state_5.sqlite").execute("select rollout_path from threads").fetchone()[0], str(target / "sessions/2026/12/09/rollout-test.jsonl"))
+        with closing(sqlite3.connect(target / "state_5.sqlite")) as conn:
+            self.assertEqual(conn.execute("select id from threads").fetchone()[0], "test")
+            self.assertEqual(conn.execute("select rollout_path from threads").fetchone()[0], str(target / "sessions/2026/12/09/rollout-test.jsonl"))
+
+    def test_source_path_flavor_is_independent_of_restore_os(self):
+        database = self.source / "state_5.sqlite"
+        target = self.base / "target"
+        for home, rollout in [
+            ("/home/user/.codex", "/home/user/.codex/sessions/chat.jsonl"),
+            (r"C:\Users\user\.codex", r"C:\Users\user\.codex\sessions\chat.jsonl"),
+            (r"\\server\share\.codex", r"\\server\share\.codex\sessions\chat.jsonl"),
+        ]:
+            with self.subTest(home=home):
+                with closing(sqlite3.connect(database)) as conn, conn:
+                    conn.execute("UPDATE threads SET rollout_path=?", (rollout,))
+                remap_rollout_paths(database, home, target)
+                with closing(sqlite3.connect(database)) as conn:
+                    self.assertEqual(conn.execute("SELECT rollout_path FROM threads").fetchone()[0],
+                                     str(target / "sessions/chat.jsonl"))
+
+    def test_remap_preserves_unrelated_and_traversal_paths(self):
+        database = self.source / "state_5.sqlite"
+        for rollout in ("/elsewhere/chat.jsonl", "/old/sessions/../../outside.jsonl"):
+            with self.subTest(rollout=rollout):
+                with closing(sqlite3.connect(database)) as conn, conn:
+                    conn.execute("UPDATE threads SET rollout_path=?", (rollout,))
+                remap_rollout_paths(database, "/old", self.base / "target")
+                with closing(sqlite3.connect(database)) as conn:
+                    self.assertEqual(conn.execute("SELECT rollout_path FROM threads").fetchone()[0], rollout)
 
     def test_occupied_target_requires_replace_and_preserves_old_home(self):
         backup(self.source, self.archive)
