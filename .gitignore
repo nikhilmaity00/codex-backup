@@ -4,3 +4,7 @@ __pycache__/
 dist/
 build/
 *.zip
+.codex-restore-*/
+recovery-safety-*/
+recovered-codex-*/
+recover_downloaded_chats.py

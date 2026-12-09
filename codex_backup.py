@@ -14,7 +14,8 @@ import sqlite3
 import sys
 import tempfile
 import zipfile
-from pathlib import Path, PurePosixPath
+from contextlib import closing
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 VERSION = 1
 MANIFEST = "manifest.json"
@@ -68,8 +69,8 @@ def source_files(root: Path) -> list[tuple[str, Path]]:
 def sqlite_snapshot(path: Path) -> bytes:
     with tempfile.TemporaryDirectory() as temp:
         dst = Path(temp) / "snapshot.sqlite"
-        with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as src:
-            with sqlite3.connect(dst) as out:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as src:
+            with closing(sqlite3.connect(dst)) as out:
                 src.backup(out)
         return dst.read_bytes()
 
@@ -141,19 +142,21 @@ def remap_rollout_paths(database: Path, source_home: str, target: Path) -> None:
     """Keep SQLite's rollout pointers valid after moving CODEX_HOME."""
     if not database.exists() or source_home == str(target):
         return
-    old = Path(source_home)
-    with sqlite3.connect(database) as conn:
+    # Interpret paths using the source OS, not the machine doing the restore.
+    source_path = PureWindowsPath if PureWindowsPath(source_home).drive else PurePosixPath
+    old = source_path(source_home)
+    with closing(sqlite3.connect(database)) as conn, conn:
         try:
             rows = conn.execute("SELECT id, rollout_path FROM threads WHERE rollout_path IS NOT NULL").fetchall()
         except sqlite3.OperationalError:
             return
         for thread_id, rollout_path in rows:
             try:
-                relative = Path(rollout_path).relative_to(old)
+                relative = source_path(rollout_path).relative_to(old)
             except ValueError:
                 continue
-            if relative.parts and relative.parts[0] in DIR_NAMES:
-                conn.execute("UPDATE threads SET rollout_path = ? WHERE id = ?", (str(target / relative), thread_id))
+            if relative.parts and allowed(relative.as_posix()):
+                conn.execute("UPDATE threads SET rollout_path = ? WHERE id = ?", (str(target.joinpath(*relative.parts)), thread_id))
 
 
 def restore(archive: Path, target: Path, replace: bool, dry_run: bool) -> None:
@@ -163,7 +166,11 @@ def restore(archive: Path, target: Path, replace: bool, dry_run: bool) -> None:
         raise ValueError(f"Refusing symlinked target: {target}")
     occupied = target.exists() and any(target.iterdir())
     if occupied and not replace:
-        raise ValueError(f"Target is not empty: {target}. Use --replace to preserve it and restore the archive.")
+        raise ValueError(
+            f"Target is not empty: {target}. Restore to a separate empty directory using "
+            "--codex-home PATH before 'restore', or use --replace to move the entire existing "
+            "Codex home aside (including settings and login). Restore does not merge conversations."
+        )
     print(f"Archive: {len(entries)} files, created {manifest['created_at']}")
     print(f"Target: {target}")
     if dry_run:
